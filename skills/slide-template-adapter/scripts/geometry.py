@@ -956,61 +956,68 @@ def measure_text_box_bounds(
                     row_y = [y]
                     for tr in tbl.rows:
                         row_y.append(row_y[-1] + int(tr.height))
-                    # Measure table header row (row 0) cells cleanly.
-                    header_row = tbl.rows[0]
-                    for ci, cell in enumerate(header_row.cells):
-                        if cell.is_spanned or not _compact_glyph_key(cell.text):
-                            continue
-                        span_w = max(1, int(getattr(cell, "span_width", 1)))
-                        span_h = max(1, int(getattr(cell, "span_height", 1)))
-                        if ci + span_w >= len(col_x) or span_h >= len(row_y):
-                            continue
-                        cx0, cy0 = col_x[ci], row_y[0]
-                        cx1, cy1 = col_x[ci + span_w], row_y[span_h]
-                        if cx1 <= cx0 or cy1 <= cy0:
-                            continue
-                        excluded = _has_unsupported_text_body(cell.text_frame._txBody)
-                        if sid in locked_ids:
-                            excluded.append("locked_size")
-                        if getattr(sh, "rotation", 0):
-                            excluded.append("rotated_shape")
-                        box_pt = [
-                            round(cx0 / EMU_PER_PT, 2),
-                            round(cy0 / EMU_PER_PT, 2),
-                            round(cx1 / EMU_PER_PT, 2),
-                            round(cy1 / EMU_PER_PT, 2),
-                        ]
-                        margins_pt = [
-                            round((cell.margin_left or 0) / EMU_PER_PT, 2),
-                            round((cell.margin_top or 0) / EMU_PER_PT, 2),
-                            round((cell.margin_right or 0) / EMU_PER_PT, 2),
-                            round((cell.margin_bottom or 0) / EMU_PER_PT, 2),
-                        ]
-                        key = f"p{page_no}/s{sid}/r0c{ci}"
-                        measured = _measure_frame_glyphs(
-                            chars_str,
-                            glyphs,
-                            [p.text for p in cell.text_frame.paragraphs],
-                            cell.text,
-                            box_pt,
-                            floors["table_header"],
-                            pw,
-                            ph,
-                        )
-                        entries[key] = {
-                            "key": key,
-                            "page": page_no,
-                            "shape_id": sid,
-                            "cell": [0, ci],
-                            "role": "table_header",
-                            "floor_pt": floors["table_header"],
-                            "box_pt": box_pt,
-                            "margins_pt": margins_pt,
-                            "excluded": excluded,
-                            "locked": sid in locked_ids,
-                            "text_preview": cell.text.strip()[:60],
-                            **measured,
-                        }
+                    # Measure table header row (row 0) and body rows (up to 20 non-spanned body cells/table).
+                    body_inspected = 0
+                    for ri, tbl_row in enumerate(tbl.rows):
+                        cell_role = "table_header" if ri == 0 else "table_body"
+                        cell_floor = floors.get(cell_role, 9.0 if ri > 0 else 9.5)
+                        for ci, cell in enumerate(tbl_row.cells):
+                            if ri > 0 and body_inspected >= 20:
+                                break
+                            if cell.is_spanned or not _compact_glyph_key(cell.text):
+                                continue
+                            span_w = max(1, int(getattr(cell, "span_width", 1)))
+                            span_h = max(1, int(getattr(cell, "span_height", 1)))
+                            if ci + span_w >= len(col_x) or ri + span_h >= len(row_y):
+                                continue
+                            cx0, cy0 = col_x[ci], row_y[ri]
+                            cx1, cy1 = col_x[ci + span_w], row_y[ri + span_h]
+                            if cx1 <= cx0 or cy1 <= cy0:
+                                continue
+                            excluded = _has_unsupported_text_body(cell.text_frame._txBody)
+                            if sid in locked_ids:
+                                excluded.append("locked_size")
+                            if getattr(sh, "rotation", 0):
+                                excluded.append("rotated_shape")
+                            box_pt = [
+                                round(cx0 / EMU_PER_PT, 2),
+                                round(cy0 / EMU_PER_PT, 2),
+                                round(cx1 / EMU_PER_PT, 2),
+                                round(cy1 / EMU_PER_PT, 2),
+                            ]
+                            margins_pt = [
+                                round((cell.margin_left or 0) / EMU_PER_PT, 2),
+                                round((cell.margin_top or 0) / EMU_PER_PT, 2),
+                                round((cell.margin_right or 0) / EMU_PER_PT, 2),
+                                round((cell.margin_bottom or 0) / EMU_PER_PT, 2),
+                            ]
+                            key = f"p{page_no}/s{sid}/r{ri}c{ci}"
+                            measured = _measure_frame_glyphs(
+                                chars_str,
+                                glyphs,
+                                [p.text for p in cell.text_frame.paragraphs],
+                                cell.text,
+                                box_pt,
+                                cell_floor,
+                                pw,
+                                ph,
+                            )
+                            entries[key] = {
+                                "key": key,
+                                "page": page_no,
+                                "shape_id": sid,
+                                "cell": [ri, ci],
+                                "role": cell_role,
+                                "floor_pt": cell_floor,
+                                "box_pt": box_pt,
+                                "margins_pt": margins_pt,
+                                "excluded": excluded,
+                                "locked": sid in locked_ids,
+                                "text_preview": cell.text.strip()[:60],
+                                **measured,
+                            }
+                            if ri > 0:
+                                body_inspected += 1
 
     summary = {
         "inspected": len(entries),

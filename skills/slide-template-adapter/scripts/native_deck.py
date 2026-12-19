@@ -443,6 +443,36 @@ def read_chart(shape):
     }
 
 
+def _svg_blob_to_png(blob):
+    """Best-effort SVG-to-PNG conversion (cairosvg / rsvg-convert / inkscape) so SVG assets never crash Pillow."""
+    head = blob[:512].lstrip()
+    if not (head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in blob[:2048])):
+        return blob
+    try:
+        import cairosvg  # type: ignore
+        return cairosvg.svg2png(bytestring=blob, scale=2.0)
+    except Exception:
+        pass
+    import pathlib, shutil, subprocess, tempfile
+    for cmd_name in ("rsvg-convert", "inkscape"):
+        exe = shutil.which(cmd_name)
+        if exe:
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    sp = pathlib.Path(td) / "in.svg"
+                    dp = pathlib.Path(td) / "out.png"
+                    sp.write_bytes(blob)
+                    if cmd_name == "rsvg-convert":
+                        r = subprocess.run([exe, "-d", "180", "-p", "180", "-o", str(dp), str(sp)], stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+                    else:
+                        r = subprocess.run([exe, str(sp), "--export-type=png", f"--export-filename={dp}"], stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+                    if r.returncode == 0 and dp.is_file():
+                        return dp.read_bytes()
+            except Exception:
+                pass
+    raise ValueError("SVG rasterization unavailable (convert SVG to PNG/PDF or install cairosvg/rsvg-convert)")
+
+
 def picture(slide, area, blob):
     import contextlib, sys
 
@@ -451,6 +481,7 @@ def picture(slide, area, blob):
             from PIL import Image
     except ImportError as exc:
         raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
+    blob = _svg_blob_to_png(blob)
     with Image.open(io.BytesIO(blob)) as pic:
         iw, ih = pic.size
     x, y, w, h = area
@@ -472,17 +503,25 @@ def clip_pdf(root, cfg):
         if type(n) != int or not 1 <= n <= len(doc):
             raise ValueError("unknown PDF page")
         pg = doc[n - 1]
-        area = pdf.Rect(*cfg["rect_pt"])
-        if pg.rotation or area.is_empty or not pg.rect.contains(area):
+        raw_area = pdf.Rect(*cfg["rect_pt"])
+        rot = int(getattr(pg, "rotation", 0) or 0) % 360
+        area = raw_area
+        if rot and (cfg.get("coord_space") == "unrotated" or (not pg.rect.contains(area) and pg.cropbox.contains(area))):
+            area = raw_area * pg.rotation_matrix
+        if area.is_empty or not pg.rect.contains(area):
             raise ValueError("review rotation or PDF crop")
         scale = min(4, 2400 / max(area.width, area.height))
         pix = pg.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=area, alpha=False)
+        if pix.is_unicolor and rot and area == raw_area and pg.cropbox.contains(raw_area):
+            alt = raw_area * pg.rotation_matrix
+            if not alt.is_empty and pg.rect.contains(alt):
+                pix = pg.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=alt, alpha=False)
         if pix.is_unicolor:
             raise ValueError("blank crop")
         return pix.tobytes("png")
 
 
-def render_content(doc, sl, root, spec, item, body, has_body):
+def render_content(doc, sl, root, spec, item, body, has_body, band=None):
     import contextlib, sys
 
     try:
@@ -495,14 +534,49 @@ def render_content(doc, sl, root, spec, item, body, has_body):
         raise ValueError("conflicting media types")
     if not kind:
         return
+    H = doc.slide_height
+    band_top, band_bottom = band if (band and len(band) == 2) else (0, H)
+    title_bottom = 0
+    if sl.shapes.title is not None:
+        _, ty, _, th = bounds(sl.shapes.title)
+        title_bottom = ty + th + round(0.015 * H)
+    safe_top = max(round(0.235 * H), band_top, title_bottom)
+    safe_bottom = min(round(0.895 * H), band_bottom)
+    if safe_bottom - safe_top < round(0.20 * H):
+        safe_top = max(round(0.235 * H), band_top)
+        safe_bottom = min(H - round(0.04 * H), band_bottom)
+    safe_top_n = round(safe_top / H, 4)
+    safe_h_n = max(0.22, round((safe_bottom - safe_top) / H, 4))
+
+    # Detect an unused second native content/picture placeholder (e.g. Two Content layout)
+    auto_media_ph = None
+    if item.get("media_idx") is None and item.get("media_box") is None:
+        body_sid = body.shape_id if body is not None else None
+        for ph in sl.placeholders:
+            ptyp = int(ph.placeholder_format.type)
+            if ptyp in (2, 7, 18) and ph.shape_id != body_sid:
+                if not is_picture(ph) and (not ph.has_text_frame or not ph.text.strip()):
+                    auto_media_ph = ph
+                    break
+
     if has_body:
-        if "body_idx" not in item:
-            body.left, body.top, body.width, body.height = box(
-                doc, item.get("body_box", [0.055, 0.25, 0.36, 0.58])
-            )
+        if "body_idx" not in item and not (body is not None and body.is_placeholder and auto_media_ph is not None):
+            bx, by, bw, bh = box(doc, item.get("body_box", [0.055, safe_top_n, 0.36, min(0.58, safe_h_n)]))
+            body.left, body.top, body.width, body.height = bx, by, bw, bh
         body.text_frame.word_wrap = True
-    left = 0.445 if has_body else 0.06
-    x, y, w, h = target(doc, sl, item, "media", [left, 0.235, 0.94 - left, 0.64])
+    if auto_media_ph is not None:
+        x, y, w, h = bounds(auto_media_ph)
+        if y < safe_top:
+            h = max(round(0.20 * H), (y + h) - safe_top)
+            y = safe_top
+        if y + h > safe_bottom:
+            h = max(round(0.20 * H), safe_bottom - y)
+        parent_el = auto_media_ph._element.getparent()
+        if parent_el is not None:
+            parent_el.remove(auto_media_ph._element)
+    else:
+        left = 0.445 if has_body else 0.06
+        x, y, w, h = target(doc, sl, item, "media", [left, safe_top_n, 0.94 - left, min(0.64, safe_h_n)])
     if min(w, h) <= 0:
         raise ValueError("empty media placeholder")
     caption = item.get("caption")
@@ -1014,6 +1088,7 @@ def summarize_pdf_geometry(pages):
 def audit_font_substitution(pptx_path, pdf_path=None):
     """Advisory, non-blocking audit comparing PPTX declared font families against PDF embedded/installed fonts."""
     import pathlib
+    import posixpath
     import shutil
     import subprocess
     import zipfile
@@ -1022,25 +1097,36 @@ def audit_font_substitution(pptx_path, pdf_path=None):
     declared = set()
     try:
         with zipfile.ZipFile(str(pptx_path), "r") as zf:
-            for name in zf.namelist():
-                if not name.endswith(".xml"):
-                    continue
-                if not (
-                    name.startswith("ppt/slides/")
-                    or name.startswith("ppt/theme/")
-                    or name.startswith("ppt/slideMasters/")
-                    or name.startswith("ppt/slideLayouts/")
-                ):
-                    continue
+            names = set(zf.namelist())
+            scan_parts = {n for n in names if n.startswith("ppt/slides/") and n.endswith(".xml")}
+            # Scan only slideLayouts actually bound to slides + active theme latin (avoids unused-layout noise).
+            for sname in list(scan_parts):
+                rel_p = "ppt/slides/_rels/" + posixpath.basename(sname) + ".rels"
+                if rel_p in names:
+                    try:
+                        rroot = ET.fromstring(zf.read(rel_p))
+                        for rel in rroot:
+                            tgt = rel.get("Target") or ""
+                            if "slideLayouts/" in tgt:
+                                resolved = posixpath.normpath(posixpath.join("ppt/slides", tgt))
+                                if resolved in names:
+                                    scan_parts.add(resolved)
+                    except Exception:
+                        pass
+            for n in names:
+                if n.startswith("ppt/theme/") and n.endswith(".xml"):
+                    scan_parts.add(n)
+            for name in scan_parts:
                 try:
                     root = ET.fromstring(zf.read(name))
                 except Exception:
                     continue
+                is_theme = name.startswith("ppt/theme/")
                 for el in root.iter():
                     tag = el.tag.split("}")[-1]
                     if tag in ("latin", "ea", "cs"):
                         tf = (el.get("typeface") or "").strip()
-                        if tf and not tf.startswith("+"):
+                        if tf and not tf.startswith("+") and (not is_theme or tag == "latin"):
                             declared.add(tf)
     except Exception:
         pass
@@ -1108,6 +1194,7 @@ def audit_font_substitution(pptx_path, pdf_path=None):
         )
     return {
         "declared_fonts": sorted(declared),
+        "active_declared_fonts": sorted(declared),
         "pdf_fonts": sorted(pdf_fonts),
         "suspected_substitutions": suspected,
         "warnings": advisories,

@@ -335,6 +335,53 @@ def adapt_text_contrast(
                 )
             )
         return records
+    if getattr(shape, "has_table", False):
+        if slide_bg_rgb is None:
+            return records
+        bg_lum = _rel_luminance(slide_bg_rgb)
+        is_dark_bg = bg_lum < 0.25
+        target_rgb = (255, 255, 255) if is_dark_bg else (30, 41, 59)
+        if _contrast_ratio(target_rgb, slide_bg_rgb) < min_ratio:
+            target_rgb = (
+                (255, 255, 255)
+                if _contrast_ratio((255, 255, 255), slide_bg_rgb) >= _contrast_ratio((0, 0, 0), slide_bg_rgb)
+                else (0, 0, 0)
+            )
+        default_tx = theme_map.get("tx1", (0, 0, 0))
+        adapted_cells = 0
+        for row in shape.table.rows:
+            for cell in row.cells:
+                if cell.is_spanned or not cell.text.strip():
+                    continue
+                tcPr = cell._tc.find(f"{_A_NS}tcPr")
+                if tcPr is not None and (
+                    tcPr.find(f"{_A_NS}solidFill") is not None
+                    or tcPr.find(f"{_A_NS}gradFill") is not None
+                    or tcPr.find(f"{_A_NS}blipFill") is not None
+                ):
+                    continue
+                for para in cell.text_frame.paragraphs:
+                    for run in para.runs:
+                        if not run.text.strip():
+                            continue
+                        rPr = run._r.find(f"{_A_NS}rPr")
+                        fg = _extract_fill_rgb(rPr, theme_map) or default_tx
+                        if _contrast_ratio(fg, slide_bg_rgb) < min_ratio:
+                            run.font.color.rgb = RGBColor(*target_rgb)
+                            adapted_cells += 1
+        if adapted_cells:
+            records.append(
+                {
+                    "slide_number": slide_number,
+                    "shape_id": shape.shape_id,
+                    "shape_name": shape.name,
+                    "backdrop_source": "slide_background_transparent_table",
+                    "backdrop_hex": _rgb_hex(slide_bg_rgb),
+                    "target_fg_hex": _rgb_hex(target_rgb),
+                    "adapted_runs": adapted_cells,
+                }
+            )
+        return records
     if not getattr(shape, "has_text_frame", False) or not shape.text.strip():
         return records
 
@@ -640,9 +687,19 @@ def transfer_text(old, new, source_shape, target, bind=rebind):
                 + str(exc.name)
             ) from exc
         target.text_frame.word_wrap = True
+        inferred_pt = 16.0
+        try:
+            master_el = new.slide_layout.slide_master._element
+            b_nodes = master_el.xpath(".//p:txStyles/p:bodyStyle/a:lvl1pPr/a:defRPr/@sz")
+            if b_nodes:
+                cand_pt = int(b_nodes[0]) / 100.0
+                if 13.0 <= cand_pt <= 20.0:
+                    inferred_pt = cand_pt
+        except Exception:
+            pass
         for p in target.text_frame.paragraphs:
             if not p.font.size:
-                p.font.size = Pt(16)
+                p.font.size = Pt(inferred_pt)
 
 
 def signature(sh, slide_map=None):
@@ -714,13 +771,17 @@ def cloned_shape(old, new, sh, area, bind=rebind):
     new.shapes._spTree.insert_element_before(xml, "p:extLst")
     obj = new.shapes[-1]
     x, y, w, h = area
+    scale_factor = 1.0
     if nd.is_picture(sh) or sh.shape_type == 6 or (not sh.has_chart and not sh.has_table):
         if not sh.width or not sh.height:
             raise ValueError("Use a group for zero-width or zero-height geometry")
         scale = min(w / sh.width, h / sh.height)
+        scale_factor = scale
         a, b = round(sh.width * scale), round(sh.height * scale)
         x, y, w, h = x + (w - a) // 2, y + (h - b) // 2, a, b
     if sh.has_table:
+        if sh.width:
+            scale_factor = min(1.0, w / sh.width)
         # Fit the grid in its column without inflating short tables to full slide height.
         natural = max(sh.height, round(len(sh.table.rows) * 0.4 * 914400))
         y += max(0, h - natural) // 2
@@ -733,6 +794,22 @@ def cloned_shape(old, new, sh, area, bind=rebind):
                 end = round(sum(sizes[: i + 1]) * extent / tot)
                 setattr(cell, attr, max(1, end - pos))
                 pos = end
+    if scale_factor < 0.92 and (sh.has_table or (sh.shape_type == 1 and sh.has_text_frame)):
+        try:
+            from pptx.util import Pt
+            mult = max(0.75, scale_factor ** 0.6)
+            frames = (
+                [c.text_frame for r in obj.table.rows for c in r.cells if not c.is_spanned]
+                if sh.has_table
+                else [obj.text_frame]
+            )
+            for tf in frames:
+                for p in tf.paragraphs:
+                    for r in p.runs:
+                        if r.font.size is not None and r.font.size.pt > 10.5:
+                            r.font.size = Pt(max(10.0, round(r.font.size.pt * mult, 1)))
+        except Exception:
+            pass
     obj.left, obj.top, obj.width, obj.height = x, y, w, h
     return obj
 
@@ -741,10 +818,20 @@ def role(ph):
     return int(ph.placeholder_format.type)
 
 
-def select(doc, item, nbody):
+def select(doc, item, body_or_nbody):
     mi = item.get("master_index", 0)
     if type(mi) != int or not 0 <= mi < len(doc.slide_masters):
         raise ValueError("Unknown master")
+    if isinstance(body_or_nbody, int):
+        nbody = body_or_nbody
+        has_media = False
+        has_pic = False
+    else:
+        body_list = list(body_or_nbody or [])
+        nbody = len(body_list)
+        has_pic = any(nd.is_picture(s) for s in body_list)
+        has_media = has_pic or any(getattr(s, "has_chart", False) or getattr(s, "has_table", False) for s in body_list)
+    is_cover = (item.get("slide_number") == 1 and nbody <= 1 and not has_media)
     if "layout_index" not in item:
         ranked = []
         for j, layout in enumerate(doc.slide_masters[mi].slide_layouts):
@@ -753,7 +840,13 @@ def select(doc, item, nbody):
             count = sum(role(p) in (2, 4, 7, 18) for p in layout.placeholders)
             has_title = any(role(p) in (1, 3) for p in layout.placeholders)
             subtitle = any(role(p) == 4 for p in layout.placeholders)
-            ranked.append((not has_title, abs(nbody - count), bool(nbody and subtitle), j))
+            pic_slots = sum(role(p) == 18 for p in layout.placeholders)
+            if is_cover:
+                sub_pen = not subtitle
+            else:
+                sub_pen = bool(nbody and subtitle)
+            pic_pen = (pic_slots == 0) if (has_pic and nbody >= 1) else (pic_slots > 0 and pic_slots == count)
+            ranked.append((not has_title, abs(nbody - count), sub_pen, pic_pen, j))
         if not ranked:
             raise ValueError("No matching layout")
         item["layout_index"] = min(ranked)[-1]
@@ -802,7 +895,7 @@ def target_layout_pairs(template_path, spec, root):
                     matched = [j for j, layout in enumerate(layouts) if layout.name == old.slide_layout.name]
                     if len(matched) == 1:
                         item["layout_index"] = matched[0]
-                select(doc, item, len(body))
+                select(doc, item, body)
                 li = int(item["layout_index"])
             else:
                 _, li = nd.select_layout(doc, item, idx)
@@ -1011,28 +1104,60 @@ def arrange(doc, sl, body, title, item, edge_probe=None):
     elif todo:
         if any(c["shape_id"] in {v.shape_id for v in body} for c in choices):
             raise ValueError("Insufficient free placeholders. Map remaining objects with box")
-        if len(free) == 1 and role(targets[free[0]]) != 4:
-            x, y, w, h = nd.bounds(targets[free[0]])
+        # Hybrid inheritance: when >=2 free placeholders exist, bind primary text object(s) to
+        # native placeholders (preserving master styling) and subdivide the remaining placeholder
+        # bounding box for overflow shapes so no ghost empty placeholders remain!
+        non_pic_free = [i for i in free if role(targets[i]) != 18]
+        text_objs = [s for s in todo if is_text(s)]
+        if len(free) >= 2 and non_pic_free and text_objs:
+            bind_budget = min(len(non_pic_free), len(free) - 1, len(text_objs))
+            for obj in text_objs[:bind_budget]:
+                idx = non_pic_free.pop(0)
+                assign(obj, dict(idx=idx))
+                free.remove(idx)
+            rem_todo = [s for s in todo if s.shape_id not in result]
+            if free:
+                boxes_rem = [nd.bounds(targets[i]) for i in free]
+                x = min(b[0] for b in boxes_rem)
+                y = min(b[1] for b in boxes_rem)
+                r_edge = max(b[0] + b[2] for b in boxes_rem)
+                b_edge = max(b[1] + b[3] for b in boxes_rem)
+                w, h = r_edge - x, b_edge - y
+            else:
+                x, y, w, h = nd.box(doc, [0.05, 0.23, 0.90, 0.66])
+            cols = 1 if (w <= h * 1.15) else 2
+            rows = (len(rem_todo) + cols - 1) // cols
+            gap = round(doc.slide_height * 0.018)
+            for j, obj in enumerate(rem_todo):
+                cw = (w - gap * (cols - 1)) // cols
+                ch = (h - gap * (rows - 1)) // rows
+                result[obj.shape_id] = (
+                    None,
+                    (x + (j % cols) * (cw + gap), y + (j // cols) * (ch + gap), cw, ch),
+                )
         else:
-            x, y, w, h = nd.box(doc, [0.05, 0.23, 0.90, 0.66])
-            band_top, band_bottom = band
-            title_end = 0
-            if title is not None and title.shape_id in result:
-                t_area = result[title.shape_id][1]
-                title_end = t_area[1] + t_area[3] + round(doc.slide_height * 0.02)
-            safe_top = max(y, band_top, title_end)
-            safe_bottom = min(y + h, band_bottom)
-            if safe_bottom - safe_top >= round(doc.slide_height * 0.20):
-                y, h = safe_top, safe_bottom - safe_top
-        cols = 2 if len(todo) > 1 else 1
-        rows = (len(todo) + cols - 1) // cols
-        gap = round(doc.slide_width * 0.018)
-        for j, obj in enumerate(todo):
-            cw, ch = (w - gap * (cols - 1)) // cols, (h - gap * (rows - 1)) // rows
-            result[obj.shape_id] = (
-                None,
-                (x + (j % cols) * (cw + gap), y + (j // cols) * (ch + gap), cw, ch),
-            )
+            if len(free) == 1 and role(targets[free[0]]) != 4:
+                x, y, w, h = nd.bounds(targets[free[0]])
+            else:
+                x, y, w, h = nd.box(doc, [0.05, 0.23, 0.90, 0.66])
+                band_top, band_bottom = band
+                title_end = 0
+                if title is not None and title.shape_id in result:
+                    t_area = result[title.shape_id][1]
+                    title_end = t_area[1] + t_area[3] + round(doc.slide_height * 0.02)
+                safe_top = max(y, band_top, title_end)
+                safe_bottom = min(y + h, band_bottom)
+                if safe_bottom - safe_top >= round(doc.slide_height * 0.20):
+                    y, h = safe_top, safe_bottom - safe_top
+            cols = 2 if len(todo) > 1 else 1
+            rows = (len(todo) + cols - 1) // cols
+            gap = round(doc.slide_width * 0.018)
+            for j, obj in enumerate(todo):
+                cw, ch = (w - gap * (cols - 1)) // cols, (h - gap * (rows - 1)) // rows
+                result[obj.shape_id] = (
+                    None,
+                    (x + (j % cols) * (cw + gap), y + (j // cols) * (ch + gap), cw, ch),
+                )
     for j, (id1, (_, area)) in enumerate(result.items()):
         x, y, w, h = area
         for id2, (_, other) in list(result.items())[:j]:
@@ -1082,7 +1207,7 @@ def build(prs, spec, root, add_page, edge_probe=None):
             matched = [j for j, layout in enumerate(layouts) if layout.name == old.slide_layout.name]
             if len(matched) == 1:
                 item["layout_index"] = matched[0]
-        sl = prs.slides.add_slide(select(prs, item, len(body)))
+        sl = prs.slides.add_slide(select(prs, item, body))
         slide_map[old.part] = sl.part
         jobs.append((item, old, sl, content, body, title))
     bind = partial(rebind, slide_map=slide_map)
@@ -1118,6 +1243,15 @@ def build(prs, spec, root, add_page, edge_probe=None):
                 dest_shapes.append((obj, dest, idx, area))
             except Exception as e:
                 raise ValueError(f"source page {k}, shape {obj.shape_id}: {e}") from e
+        # Remove truly unused empty content placeholders so overflow grids never leave ghost boxes.
+        if not preserve:
+            used_ph_ids = {dest.shape_id for _, dest, idx, _ in dest_shapes if idx is not None}
+            for ph_idx, ph_sh in list(targets.items()):
+                if role(ph_sh) in (2, 4, 7, 18) and ph_sh.shape_id not in used_ph_ids:
+                    if not nd.is_picture(ph_sh) and (not ph_sh.has_text_frame or not ph_sh.text.strip()):
+                        parent_el = ph_sh._element.getparent()
+                        if parent_el is not None:
+                            parent_el.remove(ph_sh._element)
         # Run contrast adaptation after all slide shapes are placed so enclosing card rects behind
         # transparent textboxes are accurately detected in true slide z-order.
         all_slide_shapes = list(sl.shapes)

@@ -1,21 +1,14 @@
-# 科研绘图·文字修正与中英双语排版（v7.0）
+# 科研绘图｜G04 文字修正与中英双语排版（`figure-text-bilingual-fixer` v7.1.0）
 
 ## 好任务
-
-科研插图在投稿与答辩返修中，高频遇到四类需求：① 定点修正拼写错字、科学符号、上下标公式与量纲单位（如 `MAPs → MMPs`、`mW` vs `MW`）；② 依据权威词表（`terms.json`/`terms.csv`）将整张算法流程图或机制图切换为中文、英文或中英双语版本；③ 将短标题扩展为较长标题并合理换行而不截断、不重叠；④ 彻底删除冗余阈值说明并自然还原局部底色。本 Skill 明确面向给定原图、权威词表、字体规则与指定语言版本的文字修正与双语排版任务，不创作未授权科学内容，也不因中文提问擅改要求保持英文的图稿。
+科研论文配图与技术路线图在返修或中英切换时，常见四类高频需求：复杂生物/机理图局部错字定点修正（如 `MAPs→MMPs`）、整张算法流程图按确认词表全量转中文/双语、横版流程图多处文字与公式/上下标精修、以及长标题重排与冗余阈值干净删除。核心痛点在于：直接全画布重绘复杂图容易漂移非目标曲线、引导线与未列出文字；局部手猜框回贴若存在 1–3px 偏移或窄框裁切，反而会把模型改对的新字裁坏；而对 30+ 词条流程图做二轮整图重掷又容易“修好一处、改坏两处”。本 Skill 专攻中英及双语科研光栅图的文字修正与零漂移交付，不自造未授权术语翻译，也不擅自删减科学限定语。
 
 ## 好作品
-
-本 Skill 采用**平台生图模型直改优先 + 轻量护栏与按需救援**的三步闭环架构（入口 [SKILL.md](SKILL.md)，详尽提示词模板与字段字典见 [references/domain-rules.md](references/domain-rules.md)）：
-
-1. **智能盘点与规格初始化（`scripts/label_fix_guard.py init`）**：一次读取 `case.json`、`task.md`、`capability_scope.json`、`font_rules.json`、`terms.json`/`terms.csv` 与 `environment/resources.yaml`，自动推断明确的 `requested_language_mode` 与默认 `"edit_mode": "model_full_canvas"`，并生成可选坐标参考图 `grid_overlay.png`（明确警示严禁把网格图传入生图模型）。
-2. **生图模型直改 + 原尺寸目视自检返修（主路径）**：将干净的 `/input/original.png` 与完整逐字映射表直接交给平台生图/编辑模型输出至 `/app/output/figure.png`，在全画布范围内自然适配长标题换行、整图中文翻译与删除底色还原，再经 1–2 轮原尺寸目视定向返修消除错字、截断与图形畸变。仅在局部单词替换出现明显框外漂移时选用 `composite`（LANCZOS 对齐 + 2px 边缘中位色温校准 + 向内羽化零漂移回贴）；仅在无生图模型或纯色底排字更稳时选用 `scripts/typeset.py`（支持 `"background": "auto"`、科学计数法/复合单位/`p`-value/CI 原子不断行与 `contrast_p10 >= 3.0`）。
-3. **硬/软分级审计与洁净交付（`build` + `verify_labels_fix.py`）**：严格区分阻断性硬错误（缺图、空白/未改动、非法语言模式、未目视确认标签、契约缺失）与软告警（词表差异、保护区 MAE、全画布尺寸差、草稿清理），杜绝有效成品图因合成阈值被误降级为 `partial`；自动清理 `/app/output/` 中的临时草稿图并输出精确对齐 `output_contract` 的交付物与独立验真脚本。
+本 Skill 基于实证高分 `v4.0.0` 架构精修升级为 `v7.1.0`（入口 [SKILL.md](SKILL.md)，规则与提示词见 [references/domain-rules.md](references/domain-rules.md)），采用 `init → 生图模型主轨改图与零漂移保护 (composite / Pass-2 锁框) → 3× 放大目检 + mark-verified + build + verify` 三步确定性闭环：
+1. **智能初始化与资源透传 (`init`)**：完整保留 `environment/resources.yaml` 环境变量指引（仅脱敏字面密钥）、自动从 `capability_scope.json`/`task.md` 预填 `requested_language_mode`、按词表规模自动路由默认 `edit_mode`（`<8` 词条用 `model_composite`，`>=8` 词条用 `model_full_canvas`），并完整透传最多 200 条词表与坐标参考网格。
+2. **生图模型主轨 + 零漂移配准回贴 (`composite` / `guard-composite`)**：明确要求对所有栅格科研图优先直接输入干净原图调用平台生图模型；内置 **±4px 全局平移配准**、**2px 中值边缘色温对齐**（抗深色边框/引导线干扰）、**`diff_threshold=22` 自动变化区检测**（兼顾浅灰阈值删除与扩展长标题）与 **4px 外圈裁切告警（`clipped_box_warnings`）**，数学保证框外 `outside_changed_pixels == 0`；整图流程图支持 **Pass-2 锁框修补**（以 Pass 1 为底、仅回贴 Pass 2 局部修好的 1–3 个缺陷框，100% 锁死其余已译对节点）。
+3. **3× 放大目视审计、一键核验与洁净交付 (`mark-verified` + `build` + `verify`)**：无论局部回贴还是整图 `model_full_canvas` 均自动生成含顶部保真横幅与 3× 放大前后对比条的 `audit_sheet.png`；提供 `mark-verified` 批注命令消除 30+ 词条手改 JSON 摩擦；词表强核验支持长标签换行空白容错；自动清理 `/app/output/` 草稿与错误语言副本并输出 `labels_check.json`、`label_verification.json`、`label_verification.md` 与 `result.json`（含 `non_target_fidelity`）。无生图模型时提供兼容跨 OS 字体等价、逐字 CJK+公式混合回退、暗底自适应白字、边框保护与竖排旋转的 `typeset.py` 紧急兜底。
 
 ## 好效果
-
-全部验证均基于本机合成科研图与模拟对抗夹具离线完成（未接触平台隐藏测试素材，不编造线上分数）：
-
-- **单元测试**：通过 `tests/` 全部回归、完整性、双轨及 `v6.1` 新增测试（覆盖整图流程图 `terms.json` 转中文、`G04-R04` 式长标题+阈值删除无假 `partial`、灵活契约文件名、`terms.csv` 回退、自动清理临时草稿图、科学指数/p-value/CI 原子不断行、中位环 `--tone-match` 与 `"background": "auto"`），0 失败、0 跳过。
-- **消融对抗**：运行 `benchmarks/run_ablation.py`，10 项对抗探针全部通过。
-- **已知边界与限制**：离线测试采用合成图像模拟平台生图编辑，未在离线环境调用真实在线生图 API；自动像素审计无法替代视觉复核对科学词义、公式排版与局部美感的最终判断；运行需 Python 3.9+ 与 Pillow（可选 FontTools / Tesseract）。
+- **本地离线单元与消融验证**：在本目录执行 `python -B -m unittest discover -s tests -v` 与 `benchmarks/run_ablation.py`，完整验证了 `resources.yaml` 环境变量保留与 60 词条无截断透传、±2px 平移配准+中值环防边框晕影+4px 边墨裁切告警、浅灰阈值删除自动检测（`diff_threshold=22`）、30 词条全画布换行容错+Pass-2 锁框+`mark-verified`+自动 3× 审计裁图、以及兜底 `typeset.py` 的跨 OS 字体等价/混合 CJK+上下标/暗底自适应与 90° 竖排等场景，全部测试与消融探针通过。
+- **适用边界与已知限制**：本 Skill 依赖平台生图模型完成高质量文字重绘与背景修复；若运行环境无生图模型，兜底 `typeset.py` 仅适用于纯色或已去字底图，不适合复杂纹理背景上的手绘公式重绘；以上仅为本地离线验证，平台固定隐藏案例由组织方独立评测。

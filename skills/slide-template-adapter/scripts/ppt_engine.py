@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: adapter, v6.1.0."""
+"""Native academic slides. Specialist module: adapter, v7.1.0."""
 
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ import native_deck as native
 import evidence
 import adapter as specialist
 
-ENGINE_VERSION = "6.1.0"
-DEFAULT_PPTX_NAME = "academic-presentation.pptx"
+ENGINE_VERSION = "7.1.0"
+DEFAULT_PPTX_NAME = "presentation.pptx"
 
 
 def _resolve_pptx_name(
@@ -463,7 +463,7 @@ def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
             native.write_bullet_paragraph(p, f"• {btxt}", font_pt=17)
 
     native.render_content(
-        prs, sl, input_dir, spec, sl_spec, body if (placed_body or bullets) else None, bool(bullets)
+        prs, sl, input_dir, spec, sl_spec, body if (placed_body or bullets) else None, bool(bullets), band=band
     )
     if (
         not spec.get("template_rel")
@@ -471,6 +471,20 @@ def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
         or sl_spec.get("show_source_footer")
     ):
         native.add_source_footer(prs, sl, sl_spec, idx, len(spec["slides"]))
+    contrast_edits = []
+    if spec.get("template_rel") and hasattr(specialist, "adapt_text_contrast"):
+        try:
+            t_map = specialist._theme_color_map(sl)
+            s_bg = specialist._resolve_slide_bg_rgb(sl, t_map)
+            all_sh = list(sl.shapes)
+            for sh_item in all_sh:
+                contrast_edits.extend(
+                    specialist.adapt_text_contrast(
+                        sl, sh_item, s_bg, t_map, slide_number=idx, sibling_shapes=all_sh
+                    )
+                )
+        except Exception:
+            pass
     if sl_spec.get("speaker_notes"):
         sl.notes_slide.notes_text_frame.text = evidence.format_speaker_notes(sl_spec["speaker_notes"])
 
@@ -480,8 +494,10 @@ def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
         "master_index": sl_spec.get("master_index", 0),
         "transfer": sl_spec.get("transfer"),
         "layout_index": lay_idx,
+        "layout": sl.slide_layout.name,
         "after_title": str(sl_spec.get("title", "")),
         "reason": str(sl_spec.get("narrative_role", "slide")),
+        **({"contrast_adaptations": contrast_edits} if contrast_edits else {}),
     }
 
 
@@ -1628,21 +1644,72 @@ def cmd_build(args: argparse.Namespace) -> int:
     )
     cw.writeheader()
     planned = {s.get("slide_number", i): s for i, s in enumerate(slides_spec, 1)}
+    diffs_by_slide = {d.get("slide_number"): d for d in diffs if isinstance(d, dict)}
     for idx, page in enumerate(quality["pages"], 1):
         sl = planned.get(idx, {"slide_number": idx, "narrative_role": "preserved"})
         if isinstance(sl, dict):
+            b_cnt = len(sl.get("bullets", []) or [])
+            if migrating and b_cnt == 0:
+                b_cnt = sum(len(t.splitlines()) for t in page.get("visible_text", [])[1:])
+            img_info = sl.get("image_rel", "")
+            if migrating and not img_info and page.get("figures"):
+                img_info = f"{len(page['figures'])} migrated figure(s)"
+            anc_cnt = len(sl.get("source_anchors", []) or [])
             cw.writerow(
                 {
                     "slide_number": sl.get("slide_number", idx),
                     "narrative_role": sl.get("narrative_role", ""),
                     "title": page["title"],
-                    "bullet_count": len(sl.get("bullets", []) or []),
-                    "image_rel": sl.get("image_rel", ""),
-                    "anchors_count": len(sl.get("source_anchors", []) or []),
+                    "bullet_count": b_cnt,
+                    "image_rel": img_info,
+                    "anchors_count": anc_cnt,
                     "uncertainty_note": sl.get("uncertainty_note", ""),
                 }
             )
     write_text_lf(output_dir / "slide-plan-table.csv", cbuf.getvalue())
+
+    # Export slide-by-slide evidence map (evidence-map.md & evidence-map.csv)
+    em_md = [
+        f"# Slide-by-Slide Evidence & Provenance Map — {spec.get('deck_title', cid)}",
+        "",
+        "| Slide | Layout | Title | Source Deck / Paper Locator(s) | Verbatim Anchor / Migrated Objects |",
+        "|---:|---|---|---|---|",
+    ]
+    em_rows: list[dict[str, Any]] = []
+    slides_with_anchors = 0
+    for idx, page in enumerate(quality["pages"], 1):
+        sl = planned.get(idx, {"slide_number": idx})
+        d_rec = diffs_by_slide.get(idx, {})
+        ancs = [a for a in (sl.get("source_anchors") or []) if isinstance(a, dict)]
+        if ancs:
+            slides_with_anchors += 1
+        loc_parts = [f"{a.get('source_rel', '')} ({a.get('locator', '')})" for a in ancs if a.get("source_rel")]
+        if migrating and d_rec.get("source_slide"):
+            loc_parts.insert(0, f"{spec.get('starting_deck_rel', 'starting.pptx')} (Slide {d_rec['source_slide']})")
+        locs = "; ".join(loc_parts)
+        quotes = " | ".join(str(a.get("quote", "")).strip()[:80] for a in ancs if a.get("quote"))
+        if not quotes and migrating and d_rec:
+            n_obj = d_rec.get("source_objects", 0)
+            n_ph = sum(1 for m in (d_rec.get("mappings") or []) if m.get("target_idx") is not None)
+            quotes = f"Migrated {n_obj} object(s) ({n_ph} placeholder-inherited), reopened={bool(d_rec.get('reopened_verified'))}"
+        ttl = str(page.get("title") or sl.get("title") or "")
+        lay = str(page.get("layout") or d_rec.get("layout") or "")
+        em_md.append(
+            f"| {idx} | `{lay.replace('|', '/')}` | {ttl.replace('|', '/')} | `{locs.replace('|', '/')}` | {quotes.replace('|', '/')} |"
+        )
+        em_rows.append({
+            "slide_number": idx,
+            "layout": lay,
+            "title": ttl,
+            "source_locators": locs,
+            "evidence_summary": quotes,
+        })
+    write_text_lf(output_dir / "evidence-map.md", "\n".join(em_md) + "\n")
+    ebuf = io.StringIO()
+    ew = csv.DictWriter(ebuf, fieldnames=["slide_number", "layout", "title", "source_locators", "evidence_summary"])
+    ew.writeheader()
+    ew.writerows(em_rows)
+    write_text_lf(output_dir / "evidence-map.csv", ebuf.getvalue())
 
     # Export the actual talk track, including preserved pages.
     sn_lines = [f"# Speaker Notes & Source Anchors — {spec.get('deck_title', cid)}", ""]
@@ -1738,6 +1805,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         "deck-spec.snapshot.json",
         "page-audit.json",
         "claim-source-map.json",
+        "evidence-map.md",
+        "evidence-map.csv",
         "slide-plan-table.csv",
         "speaker-notes.md",
         "slide-diff-ledger.json",
@@ -1767,6 +1836,59 @@ def cmd_build(args: argparse.Namespace) -> int:
         summary = f"已生成 {actual_slides} 页可编辑演示文稿。"
     extra_files = []
     measured = {}
+    batch_consistency: dict[str, Any] = {}
+    try:
+        title_tops_pt = []
+        hier_checked = 0
+        hier_ok = 0
+        footer_pages = 0
+        for s_idx, sl_obj in enumerate(saved.slides, 1):
+            t_sh = sl_obj.shapes.title
+            t_pt = None
+            if t_sh is not None and t_sh.has_text_frame and t_sh.text.strip():
+                if s_idx > 1 and t_sh.top is not None:
+                    title_tops_pt.append(round(int(t_sh.top) / 12700.0, 2))
+                for p_t in t_sh.text_frame.paragraphs:
+                    for r_t in p_t.runs:
+                        if r_t.font.size is not None:
+                            t_pt = max(t_pt or 0.0, float(r_t.font.size.pt))
+            body_pts = []
+            has_ftr = False
+            for sh_o in sl_obj.shapes:
+                if sh_o.is_placeholder and int(sh_o.placeholder_format.type) in (13, 15, 16):
+                    has_ftr = True
+                if sh_o._element.xpath(".//a:fld[@type='slidenum']"):
+                    has_ftr = True
+                if t_sh is not None and sh_o.shape_id == t_sh.shape_id:
+                    continue
+                if sh_o.has_text_frame and sh_o.text.strip():
+                    for p_b in sh_o.text_frame.paragraphs:
+                        for r_b in p_b.runs:
+                            if r_b.font.size is not None:
+                                body_pts.append(float(r_b.font.size.pt))
+            if has_ftr:
+                footer_pages += 1
+            if t_pt is not None and body_pts:
+                hier_checked += 1
+                if t_pt >= max(body_pts):
+                    hier_ok += 1
+        total_maps = sum(len(d.get("mappings") or []) for d in diffs)
+        inherited_maps = sum(1 for d in diffs for m in (d.get("mappings") or []) if m.get("target_idx") is not None)
+        pdf_geo = quality.get("pdf_geometry_summary", {})
+        batch_consistency = {
+            "slides_total": actual_slides,
+            "unique_layouts_used": sorted({p.get("layout", "") for p in quality.get("pages", []) if p.get("layout")}),
+            "placeholder_inheritance_rate": round(inherited_maps / total_maps, 3) if total_maps else None,
+            "title_top_spread_pt": round(max(title_tops_pt) - min(title_tops_pt), 2) if len(title_tops_pt) >= 2 else 0.0,
+            "hierarchy_valid_ratio": round(hier_ok / hier_checked, 3) if hier_checked else 1.0,
+            "footer_or_slidenum_pages": footer_pages,
+            "pdf_pptx_page_parity": bool(quality.get("pdf_pages") == actual_slides) if preview_info.get("pdf_rendered") else None,
+            "zero_clipped_pages": (len(pdf_geo.get("clipped_text_pages", [])) == 0) if pdf_geo.get("available") else None,
+            "zero_overlap_pages": (len(pdf_geo.get("text_overlap_pages", [])) == 0) if pdf_geo.get("available") else None,
+        }
+    except Exception:
+        batch_consistency = {"slides_total": actual_slides}
+
     if spec.get("template_rel"):
         template = Presentation(str(evidence.source(input_dir, spec["template_rel"])))
         width, height = template.slide_width, template.slide_height
@@ -1775,6 +1897,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "target_emu": [width, height],
             "template_xml_checked": quality["template_parts"],
             "template_xml_changed": quality["template_parts_changed"],
+            "batch_consistency": batch_consistency,
             "edge_band_probe": edge_probe,
             "edge_text_verification": edge_verification,
             "micro_refit": micro_refit_report,
@@ -1823,6 +1946,31 @@ def cmd_build(args: argparse.Namespace) -> int:
                 uniform_scale=min(width/src.slide_width,height/src.slide_height) if spec.get("placement")=="uniform" else None)
         write_json_lf(output_dir / "template-adaptation-audit.json", audit)
         extra_files.append("template-adaptation-audit.json")
+        # Export human-readable per-slide adaptation & deviation report (逐页偏差记录)
+        rep_lines = [
+            f"# Template Adaptation & Per-Slide Deviation Report — {cid}",
+            "",
+            f"- **Target Template**: `{spec['template_rel']}` (`{round(width / 914400, 2)}x{round(height / 914400, 2)} in`, template XML changed: `{len(quality['template_parts_changed'])}`)",
+            f"- **Delivered PPTX**: `{pptx_name}` (`{actual_slides}` slides) | **PDF Export**: `{preview_info.get('pdf_file') or 'skipped'}`",
+            f"- **Batch Consistency**: layouts=`{len(batch_consistency.get('unique_layouts_used', []))}` | placeholder_inheritance=`{batch_consistency.get('placeholder_inheritance_rate')}` | title_spread_pt=`{batch_consistency.get('title_top_spread_pt')}` | font_substitutions=`{font_sub_audit.get('suspected_substitutions', [])}`",
+            "",
+            "| Slide | Source Slide | Layout | Objects (Placeholder) | Contrast Flips | Outside / Overlaps | Reopened |",
+            "|---:|---:|---|---|---|---|---|",
+        ]
+        for p in quality["pages"]:
+            pno = p["page"]
+            d_rec = diffs_by_slide.get(pno, {})
+            src_sl = d_rec.get("source_slide", "-")
+            n_obj = d_rec.get("source_objects", len(p.get("shape_ids", [])))
+            n_ph = sum(1 for m in (d_rec.get("mappings") or []) if m.get("target_idx") is not None)
+            n_cf = len(d_rec.get("contrast_adaptations") or [])
+            out_ov = f"out={len(p.get('outside', []))} ov={len(p.get('overlap_candidates', []))}"
+            reop = "YES" if d_rec.get("reopened_verified", True) else "NO"
+            rep_lines.append(
+                f"| {pno} | {src_sl} | `{str(p.get('layout', '')).replace('|', '/')}` | {n_obj} ({n_ph} ph) | {n_cf} | {out_ov} | {reop} |"
+            )
+        write_text_lf(output_dir / "template-adaptation-report.md", "\n".join(rep_lines) + "\n")
+        extra_files.append("template-adaptation-report.md")
     deliverables.extend(extra_files)
     base_result: dict[str, Any] = {
         "case_id": cid,
@@ -1837,6 +1985,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         "editable_source": pptx_path.name,
         "primary_pptx": pptx_path.name,
         **measured,
+        "batch_consistency": batch_consistency,
+        "evidence_coverage": {
+            "slides_total": actual_slides,
+            "slides_with_explicit_anchors": slides_with_anchors,
+            "evidence_map_files": ["evidence-map.md", "evidence-map.csv", "claim-source-map.json"],
+        },
         "export_artifact": preview_info.get("pdf_file"),
         "content_map": quality["pages"],
         "compliance_checks": {"file_verified": pptx_ok, "audit": "page-audit.json", "problems": errors, "warnings": warnings},
